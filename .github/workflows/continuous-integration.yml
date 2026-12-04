@@ -1,5 +1,5 @@
 # Mirrors appetyte-ltd/engineering-workflows/.github/workflows/php-package-ci.yml
-# @51449172c8dacbc4fa6031552f636b0d142af11b, inlined with this repository's inputs
+# @ca846fb8bb456ceef0b83af339e67a80c227e681, inlined with this repository's inputs
 # (php-version 8.5, generate-sbom, run-semgrep with .semgrep.yml, no private packages).
 #
 # Why inline: this repository is public, and GitHub does not let public repositories
@@ -100,9 +100,67 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The scan compares against the pull request's base commit, so the
+          # full history is fetched here and no later fetch needs credentials.
+          fetch-depth: 0
 
+      # `semgrep ci` re-fetches the base commit itself, which fails without
+      # persisted credentials, and then suppresses the error and exits 0
+      # without scanning. `semgrep scan` uses the history fetched above and
+      # exits non-zero on fatal errors and on findings. Per-file errors
+      # (syntax errors, timeouts, rule errors) still exit 0, so the JSON
+      # report is checked too; only PartialParsing warnings are tolerated,
+      # because current PHP syntax produces many of them.
       - name: Run repository security policy
         env:
           SEMGREP_CONFIG: .semgrep.yml
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           SEMGREP_SEND_METRICS: 'off'
-        run: semgrep ci --config "$SEMGREP_CONFIG"
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ -z "$SEMGREP_CONFIG" ] || [ ! -f "$SEMGREP_CONFIG" ]; then
+            echo "Semgrep policy file '$SEMGREP_CONFIG' not found." >&2
+            exit 1
+          fi
+          report="$RUNNER_TEMP/semgrep-policy.json"
+          set -- --config "$SEMGREP_CONFIG" --metrics off --error --json-output "$report"
+
+          if [ -n "$BASE_SHA" ]; then
+            git cat-file -e "$BASE_SHA^{commit}"
+            baseline=$(git merge-base HEAD "$BASE_SHA")
+            echo "Pull request: reporting findings not present at $baseline."
+            set -- "$@" --baseline-commit "$baseline"
+          elif [ "$GITHUB_EVENT_NAME" = "merge_group" ]; then
+            # A merge queue commit merges the pull request into its first
+            # parent (the base, or the queue entry ahead), so only findings
+            # new relative to that parent fail, as on the pull request.
+            # Only the "Merge commit" queue method gives that shape.
+            if ! git rev-parse -q --verify "HEAD^2" > /dev/null; then
+              echo "Merge queue commit has one parent; set the queue's merge method to Merge commit." >&2
+              exit 1
+            fi
+            baseline=$(git rev-parse HEAD^1)
+            echo "Merge queue: reporting findings not present at $baseline."
+            set -- "$@" --baseline-commit "$baseline"
+          else
+            echo "No pull-request base: scanning the whole repository."
+          fi
+
+          status=0
+          semgrep scan "$@" || status=$?
+          case "$status" in 0|1) ;; *) exit "$status" ;; esac
+
+          python3 - "$report" <<'PY'
+          import json, sys
+          errors = json.load(open(sys.argv[1])).get("errors", [])
+          def kind(error):
+              value = error.get("type")
+              return value[0] if isinstance(value, list) else str(value)
+          blocking = [e for e in errors if kind(e) != "PartialParsing"]
+          for e in blocking:
+              text = " ".join(str(e.get("message", "")).split())[:300]
+              print(f"Semgrep error ({kind(e)}): {' '.join(str(e.get('path', '')).split())} {text}")
+          sys.exit(1 if blocking else 0)
+          PY
+
+          exit "$status"
