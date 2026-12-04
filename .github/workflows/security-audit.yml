@@ -1,5 +1,5 @@
 # Mirrors appetyte-ltd/engineering-workflows/.github/workflows/semgrep-audit.yml
-# @51449172c8dacbc4fa6031552f636b0d142af11b.
+# @ca846fb8bb456ceef0b83af339e67a80c227e681.
 #
 # Why inline: this repository is public, and GitHub does not let public repositories
 # call reusable workflows held in an internal repository. Keep the steps, action SHA
@@ -33,13 +33,41 @@ jobs:
         with:
           persist-credentials: false
 
+      # Always a full scan. `semgrep ci` would go diff-aware if this were ever
+      # called on a pull request, fail to fetch the base without credentials,
+      # and suppress the error. `semgrep scan` exits non-zero on fatal errors
+      # and on findings; per-file errors (syntax errors, timeouts, rule
+      # errors) still exit 0, so the JSON report is checked too. Only
+      # PartialParsing warnings are tolerated.
       - name: Run broad community security audit
         env:
           SEMGREP_SEND_METRICS: 'off'
-        run: >-
-          semgrep ci
-          --config p/php
-          --config p/javascript
-          --config p/typescript
-          --config p/security-audit
-          --config p/secrets
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          report="$RUNNER_TEMP/semgrep-audit.json"
+          status=0
+          semgrep scan \
+            --config p/php \
+            --config p/javascript \
+            --config p/typescript \
+            --config p/security-audit \
+            --config p/secrets \
+            --metrics off \
+            --error \
+            --json-output "$report" || status=$?
+          case "$status" in 0|1) ;; *) exit "$status" ;; esac
+
+          python3 - "$report" <<'PY'
+          import json, sys
+          errors = json.load(open(sys.argv[1])).get("errors", [])
+          def kind(error):
+              value = error.get("type")
+              return value[0] if isinstance(value, list) else str(value)
+          blocking = [e for e in errors if kind(e) != "PartialParsing"]
+          for e in blocking:
+              text = " ".join(str(e.get("message", "")).split())[:300]
+              print(f"Semgrep error ({kind(e)}): {' '.join(str(e.get('path', '')).split())} {text}")
+          sys.exit(1 if blocking else 0)
+          PY
+
+          exit "$status"
